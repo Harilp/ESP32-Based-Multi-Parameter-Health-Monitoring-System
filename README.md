@@ -30,11 +30,11 @@ The collected data is processed and made available through:
 5. **Display:** OLED displays sensor readings locally.
 6. **Wi-Fi Communication:** ESP32 sends data to a web dashboard for remote monitoring.
 
-### Dashboard
+## Dashboard
 
 <img width="897" height="385" alt="image" src="https://github.com/user-attachments/assets/0cb27070-edef-42d3-88d6-cd1757b1d3c6" />
 
-### Working Flowchart
+## Working Flowchart
 
 <img width="741" height="742" alt="image" src="https://github.com/user-attachments/assets/fbcadf35-09c2-474f-a0db-1e47437a833b" />
 
