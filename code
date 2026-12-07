@@ -1,0 +1,411 @@
+/* ESP32 Smart Health Watch - Clean Final Firmware
+   - MAX30102 via SparkFun MAX30105 library
+   - MPU6050 (Adafruit MPU6050)
+   - BMP280 (Adafruit BMP280)
+   - SSD1306 0.96" OLED (Adafruit SSD1306)
+   - ESP32 WebServer with /data JSON endpoint and small dashboard
+*/
+
+#include <Wire.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <ArduinoJson.h>
+
+#include "MAX30105.h"            // SparkFun MAX30105 library (supports MAX30102)
+#include <Adafruit_SSD1306.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_BMP280.h>
+#include <Adafruit_MPU6050.h>
+#include <Adafruit_Sensor.h>
+
+// ===== CONFIG =====
+const char* WIFI_SSID = "Irf";
+const char* WIFI_PASS = "Irf@123";
+const int SERVER_PORT = 80;
+
+// OLED config
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET    -1
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+
+// Sensors
+MAX30105 particleSensor;
+Adafruit_BMP280 bmp;      // I2C
+Adafruit_MPU6050 mpu;
+
+// Web server
+WebServer server(SERVER_PORT);
+
+// Presence flags
+bool haveOLED = false;
+bool haveMAX = false;
+bool haveBMP = false;
+bool haveMPU = false;
+
+// Buffers & state
+const int SAMPLE_BUFFER = 200;        // store some IR samples
+uint32_t irBuffer[SAMPLE_BUFFER];
+int irBufIdx = 0;
+
+unsigned long lastPeakTime = 0;
+float curHR = 0.0;
+float curSpO2 = 0.0; // estimated (placeholder)
+
+unsigned long stepCount = 0;
+float lastAccelMag = 0.0;
+const float STEP_THRESHOLD = 1.2; // tune this for your mounting
+unsigned long lastStepTime = 0;
+
+// BMP280 values
+float ambientTemp = 0.0;
+float pressure_hPa = 0.0;
+
+// suggestion text
+String suggestion = "Initializing...";
+
+// Timing
+unsigned long lastSensorMillis = 0;
+const unsigned long SENSOR_INTERVAL = 200; // ms
+unsigned long lastUIUpdate = 0;
+const unsigned long UI_INTERVAL = 1000; // ms
+
+// Forward declarations
+void updateSensors();
+void processIR();
+void detectStep(sensors_event_t *accel);
+void addIR(uint32_t ir);
+String generateSuggestion(float hrAvg, float spo2Avg, float temp);
+String webpageHTML();
+void handleRoot();
+void handleData();
+
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+  Serial.println("\nStarting ESP32 Smart Health Watch");
+
+  // I2C init (explicit pins)
+  Wire.begin(21, 22);
+
+  // OLED init
+  haveOLED = display.begin(SSD1306_SWITCHCAPVCC, 0x3C);
+  if (!haveOLED) {
+    Serial.println("SSD1306 not found or allocation failed");
+  } else {
+    Serial.println("OLED initialized (0x3C)");
+    display.clearDisplay();
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+    display.setCursor(0, 0);
+    display.println("OLED initialized");
+    display.display();
+  }
+
+  // MAX30105 init (MAX30102 compatible)
+  haveMAX = particleSensor.begin(Wire, I2C_SPEED_FAST);
+  if (!haveMAX) {
+    Serial.println("MAX30105 (MAX30102) not found. Check wiring.");
+  } else {
+    Serial.println("MAX30105 found");
+    particleSensor.setup();                 // default sample rate & LED pulse width
+    particleSensor.setPulseAmplitudeRed(0x1F);
+    particleSensor.setPulseAmplitudeGreen(0); // green not used here
+    // Optionally tune FIFO/LED/sample rate with particleSensor functions
+  }
+
+  // BMP280 init
+  if (bmp.begin(0x76)) {
+    haveBMP = true;
+    Serial.println("BMP280 found at 0x76");
+    bmp.setSampling(Adafruit_BMP280::MODE_NORMAL,
+                    Adafruit_BMP280::SAMPLING_X2,
+                    Adafruit_BMP280::SAMPLING_X16,
+                    Adafruit_BMP280::FILTER_X16,
+                    Adafruit_BMP280::STANDBY_MS_500);
+  } else if (bmp.begin(0x77)) {
+    haveBMP = true;
+    Serial.println("BMP280 found at 0x77");
+  } else {
+    haveBMP = false;
+    Serial.println("BMP280 not found");
+  }
+
+  // MPU6050 init
+  haveMPU = mpu.begin();
+  if (!haveMPU) {
+    Serial.println("MPU6050 not found");
+  } else {
+    Serial.println("MPU6050 found");
+    mpu.setAccelerometerRange(MPU6050_RANGE_8_G);
+    mpu.setGyroRange(MPU6050_RANGE_500_DEG);
+    mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
+  }
+
+  // initialize IR buffer
+  for (int i = 0; i < SAMPLE_BUFFER; ++i) irBuffer[i] = 0;
+
+  // WiFi connect
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  Serial.printf("Connecting to WiFi %s", WIFI_SSID);
+  int tries = 0;
+  while (WiFi.status() != WL_CONNECTED && tries < 40) {
+    delay(500);
+    Serial.print('.');
+    tries++;
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println();
+    Serial.print("Connected, IP: ");
+    Serial.println(WiFi.localIP());
+  } else {
+    Serial.println();
+    Serial.println("WiFi connect failed; starting AP mode");
+    WiFi.softAP("ESP32_HealthWatch_AP");
+    Serial.print("AP IP: ");
+    Serial.println(WiFi.softAPIP());
+  }
+
+  // Web routes
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/data", HTTP_GET, handleData);
+  server.onNotFound([](){ server.send(404, "text/plain", "Not found"); });
+  server.begin();
+  Serial.println("Web server started");
+
+  // initial OLED display
+  if (haveOLED) {
+    display.clearDisplay();
+    display.setCursor(0, 0);
+    display.println("Smart Health Watch");
+    display.println("Boot complete...");
+    display.display();
+  }
+}
+
+void loop() {
+  server.handleClient();
+  unsigned long now = millis();
+
+  if (now - lastSensorMillis >= SENSOR_INTERVAL) {
+    lastSensorMillis = now;
+    updateSensors();
+  }
+
+  if (now - lastUIUpdate >= UI_INTERVAL) {
+    lastUIUpdate = now;
+    // update OLED
+    if (haveOLED) {
+      display.clearDisplay();
+      display.setTextSize(1);
+      display.setCursor(0, 0);
+
+      display.print("HR: ");
+      display.print(curHR, 1);
+      display.println(" bpm");
+
+      display.print("SpO2: ");
+      display.print(curSpO2, 1);
+      display.println(" %");
+
+      display.print("Steps: ");
+      display.println(stepCount);
+
+      display.print("Temp: ");
+      display.print(ambientTemp, 1);
+      display.println(" C");
+
+      display.setCursor(0, 48);
+      // two-line suggestion safe-print
+      if (suggestion.length() > 32) {
+        display.println(suggestion.substring(0, 32));
+        display.println(suggestion.substring(32, min((int)suggestion.length(), 64)));
+      } else {
+        display.println(suggestion);
+      }
+      display.display();
+    }
+
+    // Serial log
+    Serial.printf("HR: %.1f bpm | SpO2: %.1f%% | Steps: %lu | Temp: %.1f C | Pres: %.1f hPa\n",
+                  curHR, curSpO2, stepCount, ambientTemp, pressure_hPa);
+  }
+}
+
+void updateSensors() {
+  // MAX30102 read - SparkFun API
+  if (haveMAX) {
+    if (particleSensor.available()) {
+      uint32_t red = particleSensor.getRed();
+      uint32_t ir = particleSensor.getIR();
+      addIR(ir);
+      processIR();
+      particleSensor.nextSample();
+      (void)red; // avoid unused warning, used in SpO2 placeholder
+    } else {
+      particleSensor.check(); // encourage sample collection
+    }
+  }
+
+  // BMP280 readings (read directly if present)
+  if (haveBMP) {
+    ambientTemp = bmp.readTemperature();
+    pressure_hPa = bmp.readPressure() / 100.0F;
+  }
+
+  // MPU6050 - accelerometer event
+  if (haveMPU) {
+    sensors_event_t a, g, temp;
+    mpu.getEvent(&a, &g, &temp);
+    detectStep(&a);
+  }
+
+  // suggestion update (simple rules)
+  suggestion = generateSuggestion(curHR, curSpO2, ambientTemp);
+}
+
+void addIR(uint32_t ir) {
+  irBuffer[irBufIdx] = ir;
+  irBufIdx = (irBufIdx + 1) % SAMPLE_BUFFER;
+}
+
+void processIR() {
+  // Very simple peak-based HR estimate (prototype only) - tune for your sensor/gain
+  int window = 30; // samples to scan back for max
+  int latest = (irBufIdx - 1 + SAMPLE_BUFFER) % SAMPLE_BUFFER;
+  uint32_t latestVal = irBuffer[latest];
+  uint32_t maxVal = 0;
+  for (int i = 0; i < window; ++i) {
+    int idx = (latest - i + SAMPLE_BUFFER) % SAMPLE_BUFFER;
+    if (irBuffer[idx] > maxVal) {
+      maxVal = irBuffer[idx];
+    }
+  }
+
+  const uint32_t PEAK_THRESHOLD = 30000UL; // adjust for your breakout/gain
+  if (latestVal > PEAK_THRESHOLD && latestVal >= maxVal) {
+    unsigned long t = millis();
+    if (lastPeakTime != 0) {
+      unsigned long intervalMs = t - lastPeakTime;
+      if (intervalMs > 300 && intervalMs < 2000) { // reasonable HR window 30-200 bpm
+        float bpm = 60000.0f / (float)intervalMs;
+        // smoothing
+        curHR = (curHR * 0.6f) + (bpm * 0.4f);
+      }
+    }
+    lastPeakTime = t;
+  }
+
+  // rough SpO2 placeholder using current red/IR values
+  uint32_t red = particleSensor.getRed();
+  uint32_t ir = particleSensor.getIR();
+  if (ir > 0) {
+    float ratio = (float)red / (float)ir;
+    float est = 110.0f - (ratio * 50.0f); // arbitrary mapping for prototype only
+    est = constrain(est, 70.0f, 100.0f);
+    curSpO2 = (curSpO2 * 0.7f) + (est * 0.3f);
+  }
+}
+
+void detectStep(sensors_event_t *accel) {
+  float ax = accel->acceleration.x;
+  float ay = accel->acceleration.y;
+  float az = accel->acceleration.z;
+  float mag = sqrt(ax*ax + ay*ay + az*az);
+  unsigned long t = millis();
+  if ((mag - lastAccelMag) > STEP_THRESHOLD && (t - lastStepTime) > 300) {
+    stepCount++;
+    lastStepTime = t;
+  }
+  lastAccelMag = mag;
+}
+
+String generateSuggestion(float hrAvg, float spo2Avg, float temp) {
+  String s = "All readings normal. Keep active!";
+  if (hrAvg > 100.0f) s = "Avg HR high (" + String(hrAvg,1) + " bpm). Try rest & breathing.";
+  if (spo2Avg > 0 && spo2Avg < 95.0f) s = "SpO2 low (" + String(spo2Avg,1) + "%). Check sensor & breathe.";
+  if (temp >= 37.5f) s = "Temp slightly high (" + String(temp,1) + "C). Hydrate & rest.";
+  if (hrAvg > 100.0f && spo2Avg < 95.0f) s = "High HR + low SpO2. Rest & seek medical help if needed.";
+  if (stepCount < 500) s += " Try a short walk.";
+  return s;
+}
+
+// Web Handlers
+void handleRoot() {
+  server.send(200, "text/html", webpageHTML());
+}
+
+void handleData() {
+  StaticJsonDocument<256> doc;
+  doc["heartRate"] = curHR;
+  doc["spo2"] = curSpO2;
+  doc["temp"] = ambientTemp;
+  doc["steps"] = stepCount;
+  doc["pressure"] = pressure_hPa;
+  doc["suggestion"] = suggestion;
+  String out;
+  serializeJson(doc, out);
+  server.send(200, "application/json", out);
+}
+
+String webpageHTML() {
+  String html = R"rawliteral(
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Smart Health Watch</title>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 12px; }
+    .card { border-radius:10px; padding:12px; box-shadow:0 2px 6px rgba(0,0,0,0.12); margin-bottom:10px; }
+    h1{font-size:20px;margin:0 0 8px 0}
+    .big { font-size:28px; font-weight:700 }
+    .small { font-size:14px; color:#444 }
+  </style>
+</head>
+<body>
+  <h1>ESP32 Smart Health Watch</h1>
+  <div class="card">
+    <div>Heart Rate: <span id="hr" class="big">--</span> bpm</div>
+    <div>SpO2: <span id="sp" class="big">--</span> %</div>
+    <div>Steps: <span id="steps" class="big">--</span></div>
+    <div>Temp: <span id="temp" class="big">--</span> °C</div>
+    <div>Pressure: <span id="pres" class="big">--</span> hPa</div>
+  </div>
+  <div class="card">
+    <div><strong>Personalized Suggestion</strong></div>
+    <div id="suggest" class="small">Loading...</div>
+  </div>
+  <script>
+    async function fetchData(){
+      try{
+        const resp = await fetch('/data');
+        if(!resp.ok) throw 'HTTP ' + resp.status;
+        const j = await resp.json();
+        document.getElementById('hr').innerText = j.heartRate.toFixed(1);
+        document.getElementById('sp').innerText = j.spo2.toFixed(1);
+        document.getElementById('steps').innerText = j.steps;
+        document.getElementById('temp').innerText = j.temp.toFixed(1);
+        document.getElementById('pres').innerText = j.pressure.toFixed(1);
+        document.getElementById('suggest').innerText = j.suggestion;
+      }catch(e){
+        console.log('Fetch error', e);
+      }
+    }
+    fetchData();
+    setInterval(fetchData, 1000);
+  </script>
+</body>
+</html>
+)rawliteral";
+  return html;
+}
+
+/* Tuning checklist
+ - Tune PEAK_THRESHOLD in processIR() depending on sensor gain / LED amplitude.
+ - For accurate SpO2: compute AC/DC for red & IR channels and apply ratio-of-ratios algorithm.
+ - Improve step detection with band-pass filtering and peak detection on accelerometer magnitude.
+ - Consider sending data to Firebase / MQTT for long-term trends and ML personalization.
+*/
