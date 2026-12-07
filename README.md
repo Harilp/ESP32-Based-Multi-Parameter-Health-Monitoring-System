@@ -50,13 +50,13 @@ The sensor modules and OLED display share the ESP32's I²C communication interfa
 
 ## Hardware Prototype
 
-##Complete Hardware Setup
+**Complete Hardware Setup**
 
-#Top view
+**Top view**
 
 <img width="860" height="363" alt="image" src="https://github.com/user-attachments/assets/559aa005-1b39-4f0f-b63e-b823475a3509" />
 
-#Bottom view
+**Bottom view**
 
 <img width="750" height="322" alt="image" src="https://github.com/user-attachments/assets/565ad06a-de5d-4eee-9e0f-30fe6113284f" />
 
